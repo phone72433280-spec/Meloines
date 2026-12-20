@@ -1,0 +1,98 @@
+name: Windows RDP via Tailscale
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 360
+    steps:
+      - name: Enable RDP & configure user
+        shell: pwsh
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) {
+            throw "Falta el secret RDP_PASSWORD en el repositorio."
+          }
+
+          # Habilitar RDP y firewall
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 1
+
+          # Asegurar usuario runneradmin y contraseña
+          $userExists = Get-LocalUser -Name "runneradmin" -ErrorAction SilentlyContinue
+          if (-not $userExists) {
+            net user runneradmin "$env:RDP_PASSWORD" /add
+          } else {
+            net user runneradmin "$env:RDP_PASSWORD"
+          }
+
+          net localgroup "Remote Desktop Users" runneradmin /add 2>$null
+          net localgroup "Administrators" runneradmin /add 2>$null
+
+      - name: Install & connect Tailscale
+        shell: pwsh
+        env:
+          TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:TS_AUTHKEY)) {
+            throw "Falta el secret TS_AUTHKEY en el repositorio."
+          }
+
+          $installer = "$env:TEMP\tailscale-setup.exe"
+          Invoke-WebRequest -Uri "https://pkgs.tailscale.com/stable/tailscale-setup-latest.exe" -OutFile $installer
+          Start-Process -FilePath $installer -ArgumentList "/quiet" -Wait
+
+          $ts = "C:\Program Files\Tailscale\tailscale.exe"
+          for ($i = 0; $i -lt 20; $i++) {
+            if (Test-Path $ts) { break }
+            Start-Sleep -Seconds 2
+          }
+
+          if (-not (Test-Path $ts)) {
+            throw "No se encontró tailscale.exe después de la instalación."
+          }
+
+          # Esperar a que el servicio de Tailscale esté activo
+          for ($i = 0; $i -lt 15; $i++) {
+            $svc = Get-Service -Name "Tailscale" -ErrorAction SilentlyContinue
+            if ($svc -and $svc.Status -eq "Running") { break }
+            Start-Sleep -Seconds 2
+          }
+
+          # Conectar con reintentos
+          $connected = $false
+          for ($i = 1; $i -le 5; $i++) {
+            & $ts up --authkey="$env:TS_AUTHKEY" --accept-routes --unattended
+            if ($LASTEXITCODE -eq 0) {
+              $connected = $true
+              break
+            }
+            Write-Host "Reintento $i de conexión a Tailscale..."
+            Start-Sleep -Seconds 5
+          }
+
+          if (-not $connected) {
+            throw "Falló tailscale up después de 5 intentos."
+          }
+
+          $ip = (& $ts ip -4 | Select-Object -First 1).Trim()
+          Write-Host "========================================" -ForegroundColor Cyan
+          Write-Host "RDP IP   : $ip" -ForegroundColor Yellow
+          Write-Host "Username : runneradmin" -ForegroundColor White
+          Write-Host "Password : (la que guardaste en RDP_PASSWORD)" -ForegroundColor White
+          Write-Host "========================================" -ForegroundColor Cyan
+
+      - name: Keep-Alive Runner (Up to 6 Hours)
+        shell: pwsh
+        run: |
+          $totalMinutes = 350
+          for ($i = 1; $i -le $totalMinutes; $i++) {
+            Start-Sleep -Seconds 60
+            if ($i % 15 -eq 0) {
+              Write-Host "Windows RDP Active: $i / $totalMinutes minutes"
+            }
+          }
